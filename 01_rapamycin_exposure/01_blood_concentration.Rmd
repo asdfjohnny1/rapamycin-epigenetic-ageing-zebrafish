@@ -1,0 +1,48 @@
+---
+title: "Whole-blood rapamycin concentration"
+output: html_document
+---
+
+Whole-blood rapamycin measured by LC-MS in 10-month-old wild-type females 3 h
+after a single meal of Low- or High-dose feed. Each sample is a pool of blood
+from 3-5 fish, so n = 3 pools per dose. With three pools per group no test has
+useful power (the smallest attainable two-sided Wilcoxon p is 0.1), so the
+concentrations are reported descriptively.
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+source(here::here("00_setup", "00_config.R"))
+stop_if_missing(path_blood)
+```
+
+```{r blood}
+blood <- read_csv(path_blood, show_col_types = FALSE) %>%
+  rename(Treatment = 1, sample = Sample, conc_ng_ml = `Concentration(ng/ml)`) %>%
+  mutate(Treatment = factor(Treatment, levels = treatment_levels))
+
+blood_summary <- blood %>%
+  group_by(Treatment) %>%
+  summarise(n_pools = n(), mean_ng_ml = mean(conc_ng_ml), median_ng_ml = median(conc_ng_ml),
+            min_ng_ml = min(conc_ng_ml), max_ng_ml = max(conc_ng_ml), .groups = "drop")
+write_table(blood_summary, "blood_concentration")
+blood_summary
+
+cat("Ratio of High to Low means:",
+    round(blood_summary$mean_ng_ml[blood_summary$Treatment == "High"] /
+          blood_summary$mean_ng_ml[blood_summary$Treatment == "Low"], 1), "\n")
+cat("Ratio of High to Low medians:",
+    round(blood_summary$median_ng_ml[blood_summary$Treatment == "High"] /
+          blood_summary$median_ng_ml[blood_summary$Treatment == "Low"], 1), "\n")
+```
+
+```{r figure, fig.width = 4, fig.height = 5}
+p_blood <- ggplot(blood, aes(Treatment, conc_ng_ml, colour = Treatment)) +
+  geom_point(size = 3, alpha = 0.8, position = position_jitter(width = 0.08, seed = 1)) +
+  stat_summary(fun = median, geom = "crossbar", width = 0.4, linewidth = 0.4) +
+  scale_y_log10(labels = scales::label_comma()) +
+  scale_colour_manual(values = master_pal, guide = "none") +
+  labs(x = NULL, y = "Blood rapamycin (ng/ml)") +
+  plot_theme
+save_fig(p_blood, "panel_blood_concentration", width = 4, height = 5)
+p_blood
+```

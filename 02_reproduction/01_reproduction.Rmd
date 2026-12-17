@@ -1,0 +1,195 @@
+---
+title: "Reproductive output under rapamycin"
+output: html_document
+---
+
+**Aged experiment.** Each focal fish (18 months old at the start of treatment)
+was paired with an untreated, younger partner of the opposite sex on two
+consecutive days, before treatment (baseline) and after 2 and 4 months of
+treatment. The outcome is whether the pair spawned. Two of the round-2 sheets
+are cell-for-cell copies of the round-1 sheet of the same block and time point
+(checked below), so round 2 is used only where it differs from round 1.
+Treatment was applied per tank and each treatment has one tank per block, so
+fish-level tests below cannot separate treatment from tank.
+
+**Lifelong experiment.** Embryos produced per female (13 females per tank,
+three tanks per treatment x genotype). Entries recorded as `NA` are missing,
+not zero.
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+source(here::here("00_setup", "00_config.R"))
+suppressPackageStartupMessages({ library(logistf); library(glmmTMB); library(emmeans) })
+stop_if_missing(path_ae_repro, path_le_repro, path_tank_key)
+tank_key <- load_tank_key()
+```
+
+## Aged experiment
+
+```{r ae-data}
+ae_raw <- read_excel(path_ae_repro) %>%
+  mutate(Sex = case_when(grepl(" F$", Fish) ~ "Female", grepl(" M$", Fish) ~ "Male"),
+         spawned = as.integer(!is.na(Alive_2h) | !is.na(Dead_2h)))
+
+# Round 2 sheets that duplicate round 1 of the same block and time point.
+sheet_key <- c("Experiment", "Treatment", "Fish", "Tank_nb", "Dead_2h", "Alive_2h", "Dead_24h", "Alive_24h")
+dup_check <- ae_raw %>%
+  group_by(Block, Time_point) %>%
+  summarise(round2_copies_round1 = identical(
+    as.data.frame(arrange(filter(pick(everything()), Round == 1)[, sheet_key], Experiment, Fish)),
+    as.data.frame(arrange(filter(pick(everything()), Round == 2)[, sheet_key], Experiment, Fish))),
+    .groups = "drop")
+write_table(dup_check, "aged_reproduction_duplicate_rounds")
+dup_check
+
+# Tank identity comes from the tank code; treatment labels in the sheet that
+# disagree with the tank code are reported and the tank code is used.
+ae <- ae_raw %>%
+  left_join(dup_check, by = c("Block", "Time_point")) %>%
+  filter(Fish != "Dead", !(Round == 2 & round2_copies_round1)) %>%
+  rename(Tank = Experiment, Treatment_sheet = Treatment) %>%
+  left_join(tank_key %>% filter(Experiment == "aged") %>% select(Tank, Treatment, Block_key = Block),
+            by = "Tank")
+label_conflicts <- ae %>% filter(Treatment_sheet != Treatment | Block != Block_key) %>%
+  distinct(Block, Time_point, Tank, Fish, Treatment_sheet, Treatment)
+write_table(label_conflicts, "aged_reproduction_label_conflicts")
+label_conflicts
+
+ae <- ae %>% filter(Block == Block_key) %>%
+  mutate(fish = paste(Tank, Fish), Time = factor(Time_point, 0:2, c("Baseline", "2 months", "4 months")))
+
+ae_fish <- ae %>%
+  group_by(Time, Block, Tank, Treatment, Sex, fish) %>%
+  summarise(attempts = n(), spawned_round1 = spawned[Round == 1][1],
+            spawned_any = as.integer(any(spawned == 1)), .groups = "drop")
+
+ae_counts <- ae_fish %>%
+  group_by(Time, Sex, Treatment) %>%
+  summarise(fish = n(), spawned_round1 = sum(spawned_round1, na.rm = TRUE),
+            spawned_any_round = sum(spawned_any), .groups = "drop")
+write_table(ae_counts, "aged_spawning_counts")
+ae_counts
+```
+
+Spawning at 2 months per sex, by Firth-penalised logistic regression (finite
+estimates under zero cells) with the fish's own baseline spawning and block
+as covariates. The outcome is spawning in round 1, the one attempt available
+for every fish.
+
+```{r ae-models}
+ae_wide <- ae_fish %>%
+  select(Time, Block, Tank, Treatment, Sex, fish, spawned_round1) %>%
+  pivot_wider(names_from = Time, values_from = spawned_round1) %>%
+  rename(baseline = Baseline, month2 = `2 months`, month4 = `4 months`) %>%
+  mutate(Block = factor(Block))
+
+firth_by_sex <- function(sex, covars) {
+  dd <- ae_wide %>% filter(Sex == sex, !is.na(month2), if_all(all_of(covars[covars != "Block"]), ~ !is.na(.x)))
+  f <- as.formula(paste("month2 ~ Treatment", if (length(covars)) paste("+", paste(covars, collapse = " + "))))
+  m <- logistf(f, data = dd)
+  null <- logistf(update(f, . ~ . - Treatment), data = dd)
+  lrt <- anova(m, null)
+  tibble(Sex = sex, term = c("Low", "High"),
+         odds_ratio = exp(coef(m)[c("TreatmentLow", "TreatmentHigh")]),
+         ci_low = exp(m$ci.lower[c("TreatmentLow", "TreatmentHigh")]),
+         ci_high = exp(m$ci.upper[c("TreatmentLow", "TreatmentHigh")]),
+         p = m$prob[c("TreatmentLow", "TreatmentHigh")],
+         treatment_lrt_chisq = lrt$chisq, treatment_lrt_df = lrt$df, treatment_lrt_p = lrt$pval,
+         n = nrow(dd))
+}
+ae_tests <- bind_rows(
+  lapply(c("Female", "Male"), firth_by_sex, covars = c("baseline", "Block")) %>% bind_rows() %>% mutate(adjustment = "baseline + block"),
+  lapply(c("Female", "Male"), firth_by_sex, covars = character(0)) %>% bind_rows() %>% mutate(adjustment = "none")
+)
+write_table(ae_tests, "aged_spawning_tests")
+ae_tests
+
+# Fisher's exact test at fish level, without baseline or block.
+ae_fisher <- ae_wide %>% filter(!is.na(month2)) %>% group_by(Sex) %>%
+  group_modify(~ tibble(fisher_p_3groups = fisher.test(table(.x$Treatment, .x$month2))$p.value,
+                        fisher_p_high_vs_control = fisher.test(table(droplevels(.x$Treatment[.x$Treatment != "Low"]),
+                                                                     .x$month2[.x$Treatment != "Low"]))$p.value)) %>%
+  ungroup()
+write_table(ae_fisher, "aged_spawning_fisher")
+ae_fisher
+
+# Baseline balance: spawning before any treatment.
+ae_baseline <- ae_wide %>% filter(!is.na(baseline)) %>% group_by(Sex) %>%
+  group_modify(~ tibble(fisher_p_baseline = fisher.test(table(.x$Treatment, .x$baseline))$p.value)) %>% ungroup()
+write_table(ae_baseline, "aged_spawning_baseline_balance")
+ae_baseline
+```
+
+```{r ae-figure, fig.width = 9, fig.height = 5}
+ae_plot <- ae_counts %>%
+  filter(Time != "4 months") %>%
+  mutate(prop = spawned_round1 / fish,
+         lo = mapply(function(x, n) binom.test(x, n)$conf.int[1], spawned_round1, fish),
+         hi = mapply(function(x, n) binom.test(x, n)$conf.int[2], spawned_round1, fish),
+         lab = paste0(spawned_round1, "/", fish))
+p_ae_spawn <- ggplot(ae_plot, aes(Treatment, prop, colour = Treatment)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), size = 0.6, linewidth = 0.9) +
+  geom_text(aes(y = hi + 0.06, label = lab), size = 3.4, fontface = "bold", show.legend = FALSE) +
+  facet_grid(Sex ~ Time) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.08), breaks = seq(0, 1, 0.25)) +
+  scale_colour_manual(values = master_pal, guide = "none") +
+  labs(x = NULL, y = "Pairs that spawned") +
+  plot_theme
+save_fig(p_ae_spawn, "panel_aged_spawning", width = 7, height = 7)
+p_ae_spawn
+```
+
+Spawning at 2 months per tank. Each treatment has one tank per block.
+
+```{r ae-tanks}
+ae_tank <- ae_fish %>% filter(Time == "2 months") %>%
+  group_by(Block, Tank, Treatment, Sex) %>%
+  summarise(fish = n(), spawned_round1 = sum(spawned_round1, na.rm = TRUE), .groups = "drop")
+write_table(ae_tank, "aged_spawning_by_tank")
+ae_tank
+```
+
+## Lifelong experiment
+
+```{r le}
+le <- read_excel(path_le_repro) %>%
+  mutate(embryos = suppressWarnings(as.numeric(`Number of embryos`))) %>%
+  select(Tank, Fish, embryos) %>%
+  left_join(tank_key %>% filter(Experiment == "lifelong"), by = "Tank")
+le_missing <- le %>% group_by(Genotype, Treatment) %>%
+  summarise(females = n(), missing = sum(is.na(embryos)), spawned = sum(embryos > 0, na.rm = TRUE),
+            median_embryos_if_spawned = median(embryos[embryos > 0], na.rm = TRUE), .groups = "drop")
+write_table(le_missing, "lifelong_reproduction_counts")
+le_missing
+
+le <- le %>% filter(!is.na(embryos)) %>% mutate(spawned = as.integer(embryos > 0))
+
+
+m_spawn <- glmmTMB(spawned ~ Treatment * Genotype + (1 | Tank), family = binomial, data = le)
+le_breeders <- filter(le, spawned == 1)
+m_count <- glmmTMB(embryos ~ Treatment * Genotype + (1 | Tank), family = nbinom2, data = le_breeders)
+le_tests <- bind_rows(lrt_table(m_spawn, "Spawned", le),
+                      lrt_table(m_count, "Embryos per spawning female", le_breeders))
+write_table(le_tests, "lifelong_reproduction_tests")
+le_tests
+
+le_contrasts <- bind_rows(
+  as_tibble(contrast(emmeans(m_spawn, ~ Treatment | Genotype, type = "response"), "trt.vs.ctrl", adjust = "holm")) %>%
+    mutate(outcome = "Spawned"),
+  as_tibble(contrast(emmeans(m_count, ~ Treatment | Genotype, type = "response"), "trt.vs.ctrl", adjust = "holm")) %>%
+    mutate(outcome = "Embryos per spawning female"))
+write_table(le_contrasts, "lifelong_reproduction_contrasts")
+le_contrasts
+```
+
+```{r le-figure, fig.width = 9, fig.height = 5}
+le_tank <- le %>% group_by(Genotype, Treatment, Tank) %>%
+  summarise(prop_spawned = mean(spawned), .groups = "drop")
+p_le_spawn <- treatment_halfeye(le_tank, "prop_spawned", "Females that spawned (tank)", facet = "Genotype") +
+  scale_y_continuous(labels = scales::percent)
+p_le_embryos <- treatment_halfeye(filter(le, spawned == 1), "embryos", "Embryos per spawning female",
+                                  facet = "Genotype")
+save_fig(p_le_spawn, "panel_lifelong_spawning", width = 6, height = 5)
+save_fig(p_le_embryos, "panel_lifelong_embryos", width = 6, height = 5)
+p_le_spawn | p_le_embryos
+```

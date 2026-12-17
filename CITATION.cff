@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the associated article."
+title: "Rapamycin, epigenetic age and ageing phenotypes in zebrafish"
+type: software
+authors:
+  - family-names: "de Coriolis"
+    given-names: "Jean-Charles"
+    affiliation: "School of Biological Sciences, University of East Anglia"
+  - family-names: "Carlsson"
+    given-names: "Hanne"
+    affiliation: "School of Biological Sciences, University of East Anglia"
+  - family-names: "Rahbari"
+    given-names: "Raheleh"
+    affiliation: "Wellcome Sanger Institute"
+  - family-names: "Maklakov"
+    given-names: "Alexei A."
+    affiliation: "School of Biological Sciences, University of East Anglia"
+  - family-names: "Immler"
+    given-names: "Simone"
+    affiliation: "School of Biological Sciences, University of East Anglia"
+license: MIT
+keywords:
+  - rapamycin
+  - mTOR
+  - epigenetic clock
+  - DNA mismatch repair
+  - ageing
+  - zebrafish

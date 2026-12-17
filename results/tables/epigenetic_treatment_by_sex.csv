@@ -1,0 +1,5 @@
+clock_set,type,term,df.residual,rss,df,sumsq,statistic,p.value
+Multi-tissue clocks,All clocks (median),delta_age ~ Sex + session + Treatment + Sex:Treatment,85,41.25472478358021,2,0.6182980722509726,0.6369614197771866,0.5314025713943218
+Multi-tissue clocks,Best clock,delta_age ~ Sex + session + Treatment + Sex:Treatment,85,282.5796353215814,2,1.2584663671372027,0.18927344336920915,0.8279080126749281
+Longitudinal clocks,All clocks (median),delta_age ~ Sex + session + Treatment + Sex:Treatment,85,650.9311937282698,2,39.65486238849712,2.589108753351075,0.08099987721147489
+Longitudinal clocks,Best clock,delta_age ~ Sex + session + Treatment + Sex:Treatment,85,69490.78352570879,2,4325.913740228119,2.6456937831428755,0.07679544098189128

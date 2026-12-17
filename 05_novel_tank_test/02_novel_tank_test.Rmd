@@ -1,0 +1,150 @@
+---
+title: "Novel tank diving test"
+output: html_document
+---
+
+Five females per tank were filmed individually from the side for 6 minutes
+in a novel tank at 9, 15 and 20 months (lifelong experiment, 18 tanks). The
+first minute is treated as acclimation.
+
+Two measurements exist. The lab's own tracking gives the proportion of time
+in the top half for every fish at every age. The idtracker.ai trajectories
+(`01_extract_ntdt_metrics.R`) give top-half time, freezing (speed below 5
+mm/s for at least 2 s) and swimming speed, with the tank's surface, bottom
+and scale located separately for each session. At 15 months the idtracker.ai
+trajectories sit at one point on the tank floor for almost the whole video
+(shown below), so tracking failed at that age and only the lab measurement is
+used there.
+
+Fish are nested in tanks and tanks carry the treatment, so every model has a
+tank random intercept. Proportions are modelled per fish on the logit scale
+with a beta distribution (values squeezed into (0, 1) by the Smithson and
+Verkuilen transformation).
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+source(here::here("00_setup", "00_config.R"))
+suppressPackageStartupMessages({ library(data.table); library(glmmTMB); library(emmeans) })
+stop_if_missing(path_ntdt_fish, path_lab_ntdt, path_ntdt_geom, path_tank_key)
+tank_key <- load_tank_key() %>% filter(Experiment == "lifelong")
+squeeze <- function(p, n) (p * (n - 1) + 0.5) / n
+```
+
+## Tracking quality
+
+```{r qc}
+geom <- read_csv(path_ntdt_geom, show_col_types = FALSE)
+geom
+
+fish <- read_csv(path_ntdt_fish, show_col_types = FALSE) %>%
+  inner_join(tank_key, by = "Tank")
+qc <- fish %>% group_by(Age) %>%
+  summarise(videos = n(), pass_valid_frames = sum(include), median_valid_frac = median(valid_frac),
+            median_speed_mm_s = median(mean_speed_mm_s, na.rm = TRUE),
+            median_top_half_pct = median(top_half_pct, na.rm = TRUE),
+            median_freezing_pct = median(freezing_pct, na.rm = TRUE), .groups = "drop")
+write_table(qc, "ntdt_tracking_qc")
+qc
+
+lab <- read_csv(path_lab_ntdt, show_col_types = FALSE) %>%
+  transmute(Age = `Age(months)`, Tank, fish_lab = Fish, lab_top_half = Half, lab_freezing = Freezing) %>%
+  inner_join(tank_key, by = "Tank")
+
+agree <- fish %>% filter(include) %>% inner_join(lab %>% select(Age, Tank, fish_lab, lab_top_half),
+                                                 by = c("Age", "Tank", "fish_lab"))
+agreement <- agree %>% group_by(Age) %>%
+  summarise(fish = n(), r = cor(top_half_pct / 100, lab_top_half, use = "complete.obs"),
+            slope = coef(lm(I(top_half_pct / 100) ~ lab_top_half))[2], .groups = "drop")
+write_table(agreement, "ntdt_lab_agreement")
+agreement
+```
+
+## Time in the top half (lab measurement, all ages)
+
+```{r top}
+lab_m <- lab %>% filter(!is.na(lab_top_half)) %>%
+  mutate(top = squeeze(lab_top_half, n()), Age = factor(Age))
+
+m_top <- glmmTMB(top ~ Treatment * Genotype * Age + (1 | Tank), family = beta_family(), data = lab_m)
+top_terms <- function(full, data) {
+  m2 <- update(full, . ~ Treatment * Genotype + Treatment * Age + Genotype * Age + (1 | Tank), data = data)
+  row <- function(a, b, term) { t <- as.data.frame(anova(a, b)); tibble(term = term, chisq = t$Chisq[2], df = t$`Chi Df`[2], p = t$`Pr(>Chisq)`[2]) }
+  full <- update(full, data = data)
+  bind_rows(
+    row(m2, full, "Treatment x Genotype x Age"),
+    row(update(m2, . ~ . - Treatment:Genotype, data = data), m2, "Treatment x Genotype"),
+    row(update(m2, . ~ . - Treatment:Age, data = data), m2, "Treatment x Age"),
+    row(update(full, . ~ Genotype * Age + (1 | Tank), data = data),
+        update(full, . ~ Treatment + Genotype * Age + (1 | Tank), data = data), "Treatment"),
+    row(update(full, . ~ Treatment * Genotype + (1 | Tank), data = data),
+        update(full, . ~ Treatment * Genotype + Age + (1 | Tank), data = data), "Age"))
+}
+top_tests <- top_terms(m_top, lab_m) %>% mutate(outcome = "top half (lab)", .before = 1)
+write_table(top_tests, "ntdt_top_half_tests")
+top_tests
+
+top_contrasts <- as_tibble(contrast(emmeans(m_top, ~ Treatment | Genotype * Age, type = "response"),
+                                    "trt.vs.ctrl", adjust = "holm"))
+write_table(top_contrasts, "ntdt_top_half_contrasts")
+top_contrasts %>% filter(p.value < 0.1)
+
+# Sensitivity: idtracker.ai top-half time at 9 and 20 months.
+trk <- fish %>% filter(include, Age != 15) %>%
+  mutate(top = squeeze(top_half_pct / 100, n()), Age = factor(Age))
+m_top_trk <- glmmTMB(top ~ Treatment * Genotype * Age + (1 | Tank), family = beta_family(), data = trk)
+top_trk_tests <- top_terms(m_top_trk, trk) %>% mutate(outcome = "top half (idtracker, 9 and 20 months)", .before = 1)
+write_table(top_trk_tests, "ntdt_top_half_tracking_tests")
+top_trk_tests
+```
+
+## Freezing and speed (idtracker.ai, 9 and 20 months)
+
+```{r freezing}
+trk <- trk %>% mutate(froze = as.integer(freezing_pct > 0))
+freeze_counts <- trk %>% group_by(Age, Genotype, Treatment) %>%
+  summarise(fish = n(), fish_that_froze = sum(froze), median_freezing_pct = median(freezing_pct), .groups = "drop")
+write_table(freeze_counts, "ntdt_freezing_counts")
+freeze_counts
+
+m_froze <- glmmTMB(froze ~ Treatment * Genotype * Age + (1 | Tank), family = binomial, data = trk)
+freeze_tests <- top_terms(m_froze, trk) %>% mutate(outcome = "any freezing", .before = 1)
+m_speed <- glmmTMB(mean_speed_mm_s ~ Treatment * Genotype * Age + (1 | Tank), family = gaussian, data = trk)
+speed_tests <- top_terms(m_speed, trk) %>% mutate(outcome = "mean speed", .before = 1)
+write_table(bind_rows(freeze_tests, speed_tests), "ntdt_freezing_speed_tests")
+bind_rows(freeze_tests, speed_tests)
+```
+
+## Figures
+
+```{r figures, fig.width = 13, fig.height = 5}
+p_y <- read_csv(path_ntdt_fish, show_col_types = FALSE) %>%
+  ggplot(aes(factor(Age), top_half_pct)) +
+  geom_boxplot(outlier.size = 0.6) +
+  labs(x = "Age (months)", y = "Top half, idtracker.ai (%)") + plot_theme
+
+p_top <- lab_m %>% mutate(top_pct = 100 * lab_top_half) %>%
+  ggplot(aes(Age, top_pct, colour = Treatment)) +
+  geom_point(alpha = 0.35, size = 1.4,
+             position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.75, seed = 3)) +
+  stat_summary(fun = median, fun.min = function(v) quantile(v, 0.25), fun.max = function(v) quantile(v, 0.75),
+               geom = "pointrange", size = 0.6, linewidth = 1, position = position_dodge(width = 0.75)) +
+  facet_wrap(~ Genotype) +
+  scale_colour_manual(values = master_pal) +
+  labs(x = "Age (months)", y = "Time in top half (%)", colour = NULL) +
+  plot_theme + theme(legend.position = "bottom")
+
+p_freeze <- freeze_counts %>%
+  mutate(prop = fish_that_froze / fish) %>%
+  ggplot(aes(factor(Age), prop, colour = Treatment)) +
+  geom_point(size = 3, position = position_dodge(width = 0.5)) +
+  facet_wrap(~ Genotype) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  scale_colour_manual(values = master_pal) +
+  labs(x = "Age (months)", y = "Fish that froze", colour = NULL) +
+  plot_theme + theme(legend.position = "bottom")
+
+save_fig(p_top, "panel_ntdt_top_half", width = 8, height = 5)
+save_fig(p_freeze, "panel_ntdt_freezing", width = 6, height = 5)
+save_fig(p_y, "panel_ntdt_tracking_qc", width = 4.5, height = 5)
+p_y | p_top | p_freeze
+```

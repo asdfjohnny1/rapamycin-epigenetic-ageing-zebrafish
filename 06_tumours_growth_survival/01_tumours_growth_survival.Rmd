@@ -1,0 +1,171 @@
+---
+title: "Ovarian tumours, body size and survival in the lifelong experiment"
+output: html_document
+---
+
+Females (13 per tank, three tanks per treatment x genotype) were dissected at
+the end of the lifelong experiment. Ovaries were scored by eye for solid
+masses ("tumours"), the number of masses (one or several) and the diameter of
+the largest. No histology was performed, so these are gross lesions.
+
+Treatment was applied to whole tanks and tumour frequency differs strongly
+between tanks of the same group, so the tank is the unit of replication.
+Fish-level models carry a tank random intercept, and a tank-level
+quasi-binomial model on the 18 tank proportions is reported alongside.
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+source(here::here("00_setup", "00_config.R"))
+suppressPackageStartupMessages({ library(glmmTMB); library(emmeans); library(lme4); library(lmerTest) })
+stop_if_missing(path_le_dissect, path_tank_key)
+tank_key <- load_tank_key() %>% filter(Experiment == "lifelong")
+
+dis <- read_excel(path_le_dissect, .name_repair = "unique_quiet")
+names(dis)[c(5, 8, 9, 10, 15, 16)] <- c("survived", "length_cm", "weight_mg", "tumour_yn", "largest_mm_class", "multiple")
+dis <- dis %>%
+  select(Fish, Tank, survived, length_cm, weight_mg, tumour_yn, largest_mm_class, multiple) %>%
+  inner_join(tank_key, by = "Tank") %>%
+  mutate(across(c(length_cm, weight_mg, largest_mm_class), ~ suppressWarnings(as.numeric(.x))),
+         died = as.integer(survived == "N"), tumour = as.integer(tumour_yn == "Y"),
+         multiple = as.integer(multiple == 1))
+final <- dis %>% filter(survived == "Y")
+stopifnot(!anyNA(final$tumour))
+```
+
+## Tumours
+
+```{r tumour-counts}
+by_group <- final %>% group_by(Genotype, Treatment) %>%
+  summarise(tanks = n_distinct(Tank), fish = n(),
+            pct_tumour = 100 * mean(tumour), pct_multiple = 100 * mean(multiple),
+            tumour = sum(tumour), multiple = sum(multiple), .groups = "drop")
+by_tank <- final %>% group_by(Genotype, Treatment, Tank) %>%
+  summarise(fish = n(), tumour = sum(tumour), multiple = sum(multiple), .groups = "drop") %>%
+  mutate(prop_tumour = tumour / fish, prop_multiple = multiple / fish)
+write_table(by_group, "tumour_counts_by_group")
+write_table(by_tank, "tumour_counts_by_tank")
+by_group
+by_tank
+```
+
+```{r tumour-models}
+fit_outcome <- function(y) {
+  f <- as.formula(paste(y, "~ Treatment * Genotype + (1 | Tank)"))
+  m <- glmmTMB(f, family = binomial, data = final)
+  tests <- lrt_table(m, y, final)
+  ctr <- as_tibble(contrast(emmeans(m, ~ Treatment | Genotype, type = "response"), "trt.vs.ctrl",
+                            adjust = "holm")) %>% mutate(outcome = y, .before = 1)
+  tank_var <- unlist(VarCorr(m)$cond)
+  # Tank-level model on the 18 tank proportions.
+  tk <- by_tank %>% mutate(k = .data[[y]])
+  qb <- glm(cbind(k, fish - k) ~ Treatment * Genotype, family = quasibinomial, data = tk)
+  qb_add <- glm(cbind(k, fish - k) ~ Treatment + Genotype, family = quasibinomial, data = tk)
+  qb_null <- glm(cbind(k, fish - k) ~ Genotype, family = quasibinomial, data = tk)
+  tank_tests <- bind_rows(
+    tibble(term = "Treatment x Genotype", as_tibble(anova(qb_add, qb, test = "F"))[2, c("F", "Pr(>F)")]),
+    tibble(term = "Treatment", as_tibble(anova(qb_null, qb_add, test = "F"))[2, c("F", "Pr(>F)")])) %>%
+    rename(F_value = F, p = `Pr(>F)`) %>% mutate(outcome = y, dispersion = summary(qb)$dispersion, .before = 1)
+  list(tests = tests %>% mutate(tank_sd = sqrt(tank_var)), contrasts = ctr, tank_tests = tank_tests)
+}
+res <- lapply(c("tumour", "multiple"), fit_outcome)
+tumour_tests <- bind_rows(lapply(res, `[[`, "tests"))
+tumour_contrasts <- bind_rows(lapply(res, `[[`, "contrasts"))
+tumour_tank_tests <- bind_rows(lapply(res, `[[`, "tank_tests"))
+write_table(tumour_tests, "tumour_tests")
+write_table(tumour_contrasts, "tumour_contrasts")
+write_table(tumour_tank_tests, "tumour_tank_level_tests")
+tumour_tests
+tumour_contrasts
+tumour_tank_tests
+
+# Within each genotype, Treatment as a three-level factor.
+within_geno <- final %>% group_by(Genotype) %>% group_modify(~ {
+  m1 <- glmmTMB(tumour ~ Treatment + (1 | Tank), family = binomial, data = .x)
+  m0 <- glmmTMB(tumour ~ 1 + (1 | Tank), family = binomial, data = .x)
+  a <- as.data.frame(anova(m0, m1))
+  tibble(chisq = a$Chisq[2], df = a$`Chi Df`[2], p = a$`Pr(>Chisq)`[2])
+}) %>% ungroup()
+write_table(within_geno, "tumour_within_genotype_tests")
+within_geno
+
+# Body weight as a covariate.
+m_wt <- glmmTMB(tumour ~ Treatment * Genotype + scale(weight_mg) + (1 | Tank), family = binomial,
+                data = filter(final, !is.na(weight_mg)))
+write_table(broom.mixed::tidy(m_wt, effects = "fixed"), "tumour_weight_adjusted")
+broom.mixed::tidy(m_wt, effects = "fixed")
+
+# Largest tumour among fish with a tumour (1 = up to 1 mm, 2 = 1-2 mm, ...).
+size <- final %>% filter(tumour == 1) %>% group_by(Genotype, Treatment) %>%
+  summarise(fish = n(), median_class = median(largest_mm_class, na.rm = TRUE),
+            share_over_2mm = mean(largest_mm_class > 2, na.rm = TRUE), .groups = "drop")
+write_table(size, "tumour_size_by_group")
+size
+```
+
+## Body size
+
+```{r size}
+size_df <- final %>% filter(!is.na(weight_mg), !is.na(length_cm))
+m_weight <- lmer(weight_mg ~ Treatment * Genotype + length_cm + (1 | Tank), data = size_df, REML = FALSE)
+m_length <- lmer(length_cm ~ Treatment * Genotype + (1 | Tank), data = size_df, REML = FALSE)
+size_tests <- bind_rows(lrt_table(m_weight, "weight at length", size_df),
+                        lrt_table(m_length, "length", size_df))
+write_table(size_tests, "body_size_tests")
+size_tests
+size_contrasts <- bind_rows(
+  as_tibble(contrast(emmeans(m_weight, ~ Treatment | Genotype), "trt.vs.ctrl", adjust = "holm")) %>% mutate(outcome = "weight at mean length (mg)"),
+  as_tibble(contrast(emmeans(m_length, ~ Treatment | Genotype), "trt.vs.ctrl", adjust = "holm")) %>% mutate(outcome = "length (cm)"))
+write_table(size_contrasts, "body_size_contrasts")
+size_contrasts
+```
+
+## Survival to the end of the experiment
+
+```{r survival}
+surv <- dis %>% group_by(Genotype, Treatment) %>%
+  summarise(fish = n(), pct_died = 100 * mean(died), died = sum(died), .groups = "drop")
+write_table(surv, "survival_by_group")
+surv
+m_died <- glmmTMB(died ~ Treatment * Genotype + (1 | Tank), family = binomial, data = dis)
+surv_tests <- lrt_table(m_died, "died before final dissection", dis)
+write_table(surv_tests, "survival_tests")
+surv_tests
+```
+
+## Figures
+
+```{r figures, fig.width = 12, fig.height = 5}
+tank_long <- by_tank %>%
+  select(Genotype, Treatment, Tank, prop_tumour, prop_multiple) %>%
+  pivot_longer(c(prop_tumour, prop_multiple), names_to = "outcome", values_to = "prop") %>%
+  mutate(outcome = factor(outcome, c("prop_tumour", "prop_multiple"),
+                          c("At least one ovarian tumour", "Multiple ovarian tumours")))
+grp_long <- by_group %>%
+  transmute(Genotype, Treatment, `At least one ovarian tumour` = tumour / fish,
+            `Multiple ovarian tumours` = multiple / fish, fish) %>%
+  pivot_longer(-c(Genotype, Treatment, fish), names_to = "outcome", values_to = "prop") %>%
+  mutate(outcome = factor(outcome, levels(tank_long$outcome)))
+# Contrasts are drawn only for outcomes whose omnibus Treatment test has p < 0.05.
+supported <- tumour_tests %>% filter(term == "Treatment", p < 0.05) %>% pull(outcome)
+br <- tumour_contrasts %>% filter(outcome %in% supported) %>%
+  transmute(outcome = factor(outcome, c("tumour", "multiple"), levels(tank_long$outcome)),
+            Genotype, group1 = "Control", group2 = sub(" / Control", "", contrast), p = p.value) %>%
+  mutate(label = p_to_stars(p)) %>% filter(!is.na(label)) %>%
+  group_by(outcome, Genotype) %>% mutate(y.position = 0.98 + 0.07 * (row_number() - 1)) %>% ungroup()
+
+p_tumour <- ggplot(tank_long, aes(Treatment, prop, colour = Treatment)) +
+  geom_point(size = 2.4, alpha = 0.7, position = position_jitter(width = 0.08, seed = 2)) +
+  geom_point(data = grp_long, shape = 23, size = 3.6, fill = "black", colour = "black") +
+  facet_grid(outcome ~ Genotype) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.15), breaks = seq(0, 1, 0.25)) +
+  scale_colour_manual(values = master_pal, guide = "none") +
+  labs(x = NULL, y = "Females per tank") +
+  plot_theme
+p_tumour <- add_brackets(p_tumour, br)
+
+p_weight <- treatment_halfeye(size_df %>% mutate(w_adj = resid(lm(weight_mg ~ length_cm, data = size_df)) + mean(weight_mg)),
+                              "w_adj", "Weight at mean length (mg)", facet = "Genotype")
+save_fig(p_tumour, "panel_tumours", width = 7, height = 7)
+save_fig(p_weight, "panel_body_weight", width = 7, height = 5)
+p_tumour | p_weight
+```

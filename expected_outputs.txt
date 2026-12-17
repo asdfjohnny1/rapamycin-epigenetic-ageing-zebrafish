@@ -1,0 +1,8 @@
+# Outputs of the epigenetic age stage, relative to the repository root. Brace expansion is allowed. check_outputs.sh
+# compares this list with the files on disk.
+data/clock_outputs/{predicted_ages.csv.gz,applied_clocks.csv,reference_ages.csv,coverage_summary.csv}
+results/tables/epigenetic_{sample_design,age_flagged_samples,plate_layout,coverage_summary,global_methylation_anova}.csv
+results/tables/epigenetic_{features_without_data,zero_filling_check,clock_performance,age_slope,treatment_effect,treatment_by_sex,treatment_sensitivity}.csv
+results/tables/epigenetic_{consensus_per_sample,samples_without_coverage,per_clock_treatment,per_clock_summary,per_clock_by_design}.csv
+results/panel_clock_validity.pdf
+results/panel_{clock_validity,epigenetic_treatment_all_clocks,epigenetic_treatment_best_clock,per_clock_effects,effect_by_clock_error,effect_by_design}_{multitissue,longitudinal}.pdf

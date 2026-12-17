@@ -1,0 +1,202 @@
+---
+title: "Group locomotion under rapamycin"
+output: html_document
+---
+
+Fish were filmed as a tank group in a 235 mm circular arena. idtracker.ai
+identities are assigned afresh in every video, so tracks cannot be linked to
+individual fish across videos or ages. The experimental unit is therefore the
+tank at each age, and track metrics (`01_extract_locomotion_metrics.R`) are
+averaged within tank x age, weighting each track by its valid time.
+
+Metrics over minutes 1-21 of each recording, with positions binned to 10 Hz, are mean
+speed, peak speed (95th percentile), thigmotaxis (time within 20 mm of the
+wall), turning rate while swimming faster than 20 mm/s, and time moving
+(speed above 10 mm/s).
+
+**Aged experiment.** Six tanks (one per treatment per block) filmed before
+treatment and after 2 and 4 months. The treatment effect is the change from
+baseline, tested as the Treatment x period interaction, with tank as a random effect,
+plus a permutation test over the 36 ways of assigning the three treatments to
+the three tanks of each block. Relabelling the treatments identically in
+both blocks leaves the statistic unchanged, so the smallest attainable
+permutation p is 1/6.
+
+**Lifelong experiment.** 18 tanks (three per treatment x genotype) filmed at
+5, 11, 13, 16 and 19 months. Trajectories at 8 months are absent from the
+tracking output; the independent lab speed measurements cover all six ages
+and are analysed as a check.
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+source(here::here("00_setup", "00_config.R"))
+suppressPackageStartupMessages({ library(data.table); library(lme4); library(lmerTest); library(emmeans) })
+stop_if_missing(path_loco_tracks, path_loco_calib, path_lab_speed_ae, path_lab_speed_le, path_tank_key)
+tank_key <- load_tank_key()
+
+metrics <- c(mean_speed_mm_s = "Mean speed (mm/s)", peak_speed_mm_s = "Peak speed (mm/s)",
+             thigmotaxis_pct = "Thigmotaxis (%)", turn_rate_deg_s = "Turning rate (deg/s)",
+             time_moving_pct = "Time moving (%)")
+```
+
+## Tracking quality and validation
+
+```{r qc}
+videos <- fread(path_loco_calib)
+qc <- videos[, .(videos = .N, px_per_mm_median = median(px_per_mm), px_per_mm_range = diff(range(px_per_mm)),
+                 aspect_median = median(aspect), fps = paste(unique(fps), collapse = ",")),
+             by = .(Experiment, Timepoint)]
+write_table(qc, "locomotion_video_qc")
+qc
+
+tracks <- fread(path_loco_tracks)[valid_s > 0]
+tracks[, .(tracks = .N, median_valid_s = median(valid_s), median_jump_frac = median(jump_frac)), by = .(Experiment, Timepoint)]
+
+tank_age <- tracks[, c(lapply(.SD, function(v) weighted.mean(v, valid_s, na.rm = TRUE)),
+                       .(tracks = .N, valid_min = sum(valid_s) / 60)),
+                   by = .(Experiment, Tank, Timepoint),
+                   .SDcols = c(names(metrics), "mean_speed_min_2_6", "mean_speed_min_16_21")] %>%
+  as_tibble() %>%
+  mutate(Experiment = recode(Experiment, Aged_Locomotion = "aged", Lifelong_Locomotion = "lifelong")) %>%
+  inner_join(tank_key, by = c("Experiment", "Tank"))
+unmatched <- setdiff(unique(tracks$Tank), tank_key$Tank)
+cat("Tanks without a treatment record (excluded):", paste(unmatched, collapse = ", "), "\n")
+write_table(tank_age, "locomotion_tank_age_metrics")
+
+# Agreement with the lab's independent per-fish speed measurements.
+lab_ae <- read_csv(path_lab_speed_ae, show_col_types = FALSE) %>%
+  transmute(Experiment = "aged", Tank, Timepoint = paste0("T", Time), Segment, speed = `Speed(mm/s)`)
+lab_le <- read_csv(path_lab_speed_le, show_col_types = FALSE) %>%
+  transmute(Experiment = "lifelong", Tank, Age = `Age(months)`, Segment, speed = `Speed(mm/s)`) %>%
+  mutate(Timepoint = c(`5` = "T1", `8` = "T2", `11` = "T3", `13` = "T4", `16` = "T5", `19` = "T6")[as.character(Age)])
+lab <- bind_rows(lab_ae, lab_le) %>%
+  group_by(Experiment, Tank, Timepoint, Segment) %>% summarise(lab_speed = mean(speed), .groups = "drop") %>%
+  pivot_wider(names_from = Segment, values_from = lab_speed, names_prefix = "lab_")
+agree <- tank_age %>% inner_join(lab, by = c("Experiment", "Tank", "Timepoint"))
+agreement <- agree %>% group_by(Experiment, Timepoint) %>%
+  summarise(tanks = n(), r_min_2_6 = cor(mean_speed_min_2_6, `lab_2-6`, use = "complete.obs"),
+            r_min_16_21 = cor(mean_speed_min_16_21, `lab_16-21`, use = "complete.obs"),
+            ratio_min_2_6 = median(mean_speed_min_2_6 / `lab_2-6`, na.rm = TRUE), .groups = "drop")
+write_table(agreement, "locomotion_lab_agreement")
+agreement
+```
+
+## Aged experiment
+
+```{r aged}
+ae <- tank_age %>% filter(Experiment == "aged") %>%
+  mutate(Time = factor(Timepoint, c("T0", "T1", "T2"), c("Baseline", "2 months", "4 months")),
+         period = factor(ifelse(Time == "Baseline", "baseline", "treated"), c("baseline", "treated")),
+         Block = factor(Block))
+
+assignments <- {
+  o <- as.matrix(expand.grid(rep(list(treatment_levels), 3)))
+  o <- o[apply(o, 1, function(r) length(unique(r)) == 3), ]
+  g <- expand.grid(b1 = seq_len(nrow(o)), b2 = seq_len(nrow(o)))
+  lapply(seq_len(nrow(g)), function(i) list(o[g$b1[i], ], o[g$b2[i], ]))
+}
+blocks_tanks <- ae %>% distinct(Block, Tank, Treatment) %>% arrange(Block, Treatment)
+
+ae_fit <- function(d, y) lmer(as.formula(paste(y, "~ Treatment * period + Block + (1 | Tank)")), data = d)
+ae_stat <- function(d, y) {
+  f <- suppressMessages(ae_fit(d, y))
+  anova(f)["Treatment:period", "F value"]
+}
+
+ae_tests <- lapply(names(metrics), function(y) {
+  f <- suppressMessages(ae_fit(ae, y))
+  a <- anova(f)["Treatment:period", ]
+  em <- emmeans(f, ~ Treatment | period, lmer.df = "kenward-roger")
+  change <- as_tibble(contrast(em, interaction = c("trt.vs.ctrl", "revpairwise"), by = NULL, adjust = "none"))
+  obs <- a[["F value"]]
+  perm <- vapply(assignments, function(a2) {
+    map <- setNames(c(a2[[1]], a2[[2]]), c(blocks_tanks$Tank[blocks_tanks$Block == 1], blocks_tanks$Tank[blocks_tanks$Block == 2]))
+    d <- ae %>% mutate(Treatment = factor(map[Tank], levels = treatment_levels))
+    ae_stat(d, y)
+  }, numeric(1))
+  tibble(metric = y, F_interaction = obs, df_num = a$NumDF, df_den = a$DenDF, p_interaction = a$`Pr(>F)`,
+         p_tank_permutation = mean(perm >= obs - 1e-9),
+         low_vs_control_change = change$estimate[1], high_vs_control_change = change$estimate[2],
+         low_p = change$p.value[1], high_p = change$p.value[2])
+}) %>% bind_rows() %>% mutate(p_interaction_bh = p.adjust(p_interaction, "BH"))
+write_table(ae_tests, "locomotion_aged_tests")
+ae_tests
+```
+
+## Lifelong experiment
+
+```{r lifelong}
+le <- tank_age %>% filter(Experiment == "lifelong") %>%
+  mutate(Age = factor(c(T1 = 5, T2 = 8, T3 = 11, T4 = 13, T5 = 16, T6 = 19)[Timepoint]))
+
+le_lrt <- function(d, y) {
+  full <- lmer(as.formula(paste(y, "~ Treatment * Genotype * Age + (1 | Tank)")), data = d, REML = FALSE)
+  m2 <- update(full, . ~ Treatment * Genotype + Treatment * Age + Genotype * Age + (1 | Tank))
+  m_tg <- update(m2, . ~ . - Treatment:Genotype)
+  m_ta <- update(m2, . ~ . - Treatment:Age)
+  m_main <- update(full, . ~ Genotype * Age + (1 | Tank))
+  m_add <- update(full, . ~ Treatment + Genotype * Age + (1 | Tank))
+  row <- function(a, b, term) { t <- anova(a, b); tibble(term = term, chisq = t$Chisq[2], df = t$Df[2], p = t$`Pr(>Chisq)`[2]) }
+  bind_rows(row(m2, full, "Treatment x Genotype x Age"), row(m_tg, m2, "Treatment x Genotype"),
+            row(m_ta, m2, "Treatment x Age"), row(m_main, m_add, "Treatment")) %>%
+    mutate(metric = y, .before = 1)
+}
+le_tests <- lapply(names(metrics), le_lrt, d = le) %>% bind_rows() %>%
+  group_by(term) %>% mutate(p_bh = p.adjust(p, "BH")) %>% ungroup()
+write_table(le_tests, "locomotion_lifelong_tests")
+le_tests %>% filter(term == "Treatment" | p < 0.05)
+
+le_contrasts <- lapply(names(metrics), function(y) {
+  f <- lmer(as.formula(paste(y, "~ Treatment * Genotype + Age + (1 | Tank)")), data = le)
+  as_tibble(contrast(emmeans(f, ~ Treatment | Genotype), "trt.vs.ctrl", adjust = "holm")) %>%
+    mutate(metric = y, .before = 1)
+}) %>% bind_rows()
+write_table(le_contrasts, "locomotion_lifelong_contrasts")
+le_contrasts
+
+# Lab speed at all six ages, tank means of the 2-6 min segment.
+lab_tank <- lab_le %>% filter(Segment == "2-6") %>% group_by(Tank, Age) %>%
+  summarise(speed = mean(speed), .groups = "drop") %>%
+  inner_join(tank_key, by = "Tank") %>% mutate(Age = factor(Age))
+lab_tests <- le_lrt(lab_tank, "speed") %>% mutate(metric = "lab speed, minutes 2-6, ages 5-19")
+write_table(lab_tests, "locomotion_lifelong_lab_speed_tests")
+lab_tests
+```
+
+## Figures
+
+```{r figures, fig.width = 14, fig.height = 9}
+long_ae <- ae %>% select(Tank, Treatment, Time, all_of(names(metrics)[1:4])) %>%
+  pivot_longer(all_of(names(metrics)[1:4]), names_to = "metric") %>%
+  mutate(metric = factor(metrics[metric], levels = metrics))
+p_ae <- ggplot(long_ae, aes(Time, value, colour = Treatment, group = Tank)) +
+  geom_line(alpha = 0.7) + geom_point(size = 2) +
+  facet_wrap(~ metric, scales = "free_y", nrow = 1) +
+  scale_colour_manual(values = master_pal) +
+  labs(x = NULL, y = NULL, colour = NULL) +
+  plot_theme + theme(legend.position = "bottom", axis.text.x = element_text(angle = 30, hjust = 1))
+
+long_le <- le %>% select(Tank, Treatment, Genotype, Age, all_of(names(metrics)[1:4])) %>%
+  pivot_longer(all_of(names(metrics)[1:4]), names_to = "metric") %>%
+  mutate(metric = factor(metrics[metric], levels = metrics), Age_n = as.numeric(as.character(Age)))
+p_le <- ggplot(long_le, aes(Age_n, value, colour = Treatment)) +
+  geom_line(aes(group = Tank), alpha = 0.25) +
+  stat_summary(fun = mean, geom = "line", linewidth = 1) +
+  stat_summary(fun.data = mean_se, geom = "pointrange", size = 0.3) +
+  ggh4x::facet_grid2(Genotype ~ metric, scales = "free_y", independent = "y") +
+  scale_colour_manual(values = master_pal) +
+  labs(x = "Age (months)", y = NULL, colour = NULL) +
+  plot_theme + theme(legend.position = "bottom")
+
+p_agree <- ggplot(agree, aes(`lab_2-6`, mean_speed_min_2_6, colour = Experiment)) +
+  geom_abline(linetype = "dashed", colour = "grey50") + geom_point(alpha = 0.7) +
+  scale_colour_manual(values = c(aged = "#E69F00", lifelong = "#0072B2")) +
+  labs(x = "Lab speed, minutes 2-6 (mm/s)", y = "Recomputed speed, minutes 2-6 (mm/s)", colour = NULL) +
+  coord_equal() + plot_theme + theme(legend.position = "bottom")
+
+save_fig(p_ae, "panel_locomotion_aged", width = 14, height = 4.5)
+save_fig(p_le, "panel_locomotion_lifelong", width = 14, height = 7)
+save_fig(p_agree, "panel_locomotion_lab_agreement", width = 5, height = 5.5)
+p_ae / p_le
+p_agree
+```

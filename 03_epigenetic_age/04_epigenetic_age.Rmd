@@ -1,0 +1,435 @@
+---
+title: "Epigenetic age of rapamycin-treated fish"
+output: html_document
+---
+
+Fin clocks of two companion studies were applied to 95 fin RRBS samples from the
+aged experiment, wild-type fish of both sexes sampled after 2 and 4 months of
+treatment in two blocks, so four sampling sessions. All fish share one date of
+birth, so chronological age is fixed by the session. Each block holds one tank
+per treatment, so treatment is replicated by two tanks. The clocks are used as
+fitted on the training fish of each study, which did not include any of these
+samples.
+
+- **Multi-tissue clocks.** Caudal fin clocks trained on one sample per fish from
+  two sequencing runs. All their training fish older than 6 months are from run
+  1, and the rapamycin samples are from run 2.
+- **Longitudinal clocks.** Fin clocks trained on repeated samples of germline-
+  ablated and control fish aged 4 to 22 months, all from run 2.
+
+Two predictions are analysed for each sample and clock set.
+
+- **All clocks (median).** The median prediction over all clocks of the set,
+  which does not depend on the choice of a single clock.
+- **Best clock.** The clock with the lowest training error in its study.
+
+The notebook asks, in order, (1) how many clock features had data; (2) do the
+clocks track chronological age in these samples; (3) does Δ-Age differ between
+treatments, with samples as the unit; (4) does the treatment effect depend on
+the accuracy or the design of the clock.
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+source(here::here("00_setup", "00_config.R"))
+# The four clock tables are written by: bash run_epigenetic_age.sh predict
+stop_if_missing(path_clock_pred, path_clocks, path_reference, path_coverage, path_metadata, path_tank_key)
+max_filled <- 0.1
+set_labels <- c(multitissue = "Multi-tissue clocks", longitudinal = "Longitudinal clocks")
+```
+
+## Samples
+
+```{r samples}
+meta <- read_excel(path_metadata) %>%
+  filter(Clock == "rapamycin") %>%
+  transmute(sample = Sanger_new_ID, Block = as.integer(Block), Timepoint = as.integer(Timepoint),
+            Sex = recode(Sex, F = "Female", M = "Male"),
+            Treatment = factor(Treatment, levels = treatment_levels),
+            age_days_sheet = as.numeric(Age), clip_date = as.Date(Fin_clip_day),
+            plate_well = Plate_well, plate_col = as.integer(sub("^[A-H]", "", Plate_well)),
+            plate_row = sub("[0-9]+$", "", Plate_well), tube = original_tube_ID) %>%
+  mutate(session = paste0("B", Block, "_T", Timepoint),
+         tank = paste0("B", Block, "_", Treatment))
+
+# Session age is the modal recorded age of the session; samples whose own
+# clip date differs from their session's are flagged.
+session_age <- meta %>% count(session, age_days_sheet) %>% group_by(session) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  transmute(session, age_days = age_days_sheet, age_months = age_days / 30.44)
+meta <- meta %>% left_join(session_age, by = "session") %>%
+  mutate(age_flag = abs(age_days_sheet - age_days) > 7)
+
+design <- meta %>% count(session, age_days, Treatment, Sex) %>%
+  pivot_wider(names_from = c(Treatment, Sex), values_from = n)
+write_table(design, "epigenetic_sample_design")
+design
+
+flagged <- meta %>% filter(age_flag) %>% select(sample, session, Treatment, Sex, tube, clip_date, age_days_sheet, age_days)
+write_table(flagged, "epigenetic_age_flagged_samples")
+flagged
+
+# Plate layout: each column holds one session x treatment, rows A-D female, E-H male.
+layout <- meta %>% count(plate_col, session, Treatment) %>% arrange(plate_col)
+write_table(layout, "epigenetic_plate_layout")
+layout
+```
+
+## Sequencing depth and global methylation
+
+```{r coverage}
+coverage <- read_csv(path_coverage, show_col_types = FALSE) %>% inner_join(meta, by = "sample")
+stopifnot(setequal(coverage$sample, meta$sample))
+
+# 5 reads is the lowest minimum coverage of the clocks; a sample without any such position has no clock features
+failed <- coverage %>% filter(n_positions_5x == 0) %>%
+  select(sample, session, Treatment, Sex, n_positions, median_depth, n_positions_5x)
+write_table(failed, "epigenetic_samples_without_coverage")
+failed
+coverage <- coverage %>% filter(!sample %in% failed$sample)
+meta <- meta %>% filter(!sample %in% failed$sample)
+
+cov_summary <- coverage %>%
+  summarise(n_samples = n(), median_depth = median(median_depth), median_positions_5x = median(n_positions_5x),
+            min_positions_5x = min(n_positions_5x), max_positions_5x = max(n_positions_5x))
+write_table(cov_summary, "epigenetic_coverage_summary")
+cov_summary
+
+glob <- lm(mean_meth_5x ~ session + Treatment + Sex, data = coverage)
+write_table(broom::tidy(anova(glob)), "epigenetic_global_methylation_anova")
+anova(glob)
+```
+
+## Predictions
+
+Δ-Age is predicted minus chronological age in months.
+
+```{r predictions}
+label_set <- function(x) factor(set_labels[x], set_labels)
+clocks <- read_csv(path_clocks, show_col_types = FALSE, col_types = cols(r2_threshold = "c", coverage = "c")) %>%
+  mutate(clock_set = label_set(clock_set))
+pred <- read_csv(path_clock_pred, show_col_types = FALSE) %>% mutate(clock_set = label_set(clock_set)) %>%
+  inner_join(meta, by = "sample")
+stopifnot(nrow(pred) == nrow(clocks) * nrow(meta), !anyDuplicated(clocks$task_id), sum(clocks$selected) == length(set_labels))
+clocks %>% group_by(clock_set) %>% summarise(clocks = n(), best_clock = task_id[selected])
+
+type_levels <- c("All clocks (median)", "Best clock")
+consensus <- pred %>% group_by(clock_set, sample) %>%
+  summarise(predicted_age = median(predicted_age), predicted_age_training_mean = median(predicted_age_training_mean),
+            filled_share = mean(filled_share), .groups = "drop")
+ages <- bind_rows(`All clocks (median)` = consensus,
+                  `Best clock` = pred %>% filter(task_id %in% clocks$task_id[clocks$selected]) %>% select(all_of(names(consensus))),
+                  .id = "type") %>%
+  mutate(type = factor(type, type_levels)) %>%
+  inner_join(meta, by = "sample") %>%
+  mutate(delta_age = predicted_age - age_months)
+# Applies f to the samples of each clock set and prediction
+by_prediction <- function(f) ages %>% group_by(clock_set, type) %>% group_modify(~ f(.x)) %>% ungroup()
+write_table(ages %>% select(clock_set, type, sample, session, Treatment, Sex, tank, age_months, predicted_age, delta_age,
+                            predicted_age_training_mean, filled_share), "epigenetic_consensus_per_sample")
+```
+
+### 1. Clock features without data
+
+A feature without data is set to 0, as in training. A zero for a feature that
+is usually methylated moves the predicted age, so the analysis is repeated with
+the mean of the training fish in place of the zeros. For all clocks, the share
+of features without data is the mean over the clocks.
+
+```{r filled}
+filled <- ages %>% group_by(clock_set, type, Treatment) %>%
+  summarise(mean_share = mean(filled_share), max_share = max(filled_share),
+            samples_above_10_percent = sum(filled_share > max_filled), .groups = "drop")
+write_table(filled, "epigenetic_features_without_data")
+filled
+
+fill_check <- ages %>% group_by(clock_set, type) %>%
+  summarise(median_predicted_zero = median(predicted_age), median_predicted_training_mean = median(predicted_age_training_mean),
+            median_absolute_change = median(abs(predicted_age - predicted_age_training_mean)),
+            medae_zero = median(abs(delta_age)), medae_training_mean = median(abs(predicted_age_training_mean - age_months)),
+            r_zero = cor(predicted_age, age_months), r_training_mean = cor(predicted_age_training_mean, age_months),
+            .groups = "drop")
+write_table(fill_check, "epigenetic_zero_filling_check")
+fill_check
+```
+
+### 2. Do the clocks track chronological age here?
+
+The sessions span 3.6 months of age, so the correlation with age has little
+range to work with.
+
+```{r validity}
+clock_perf <- pred %>% group_by(clock_set, task_id) %>%
+  summarise(r = if (sd(predicted_age) > 0) cor(predicted_age, age_months) else NA_real_,
+            medae = median(abs(predicted_age - age_months)), median_delta_age = median(predicted_age - age_months),
+            sd_predicted = sd(predicted_age), mean_filled_share = mean(filled_share), .groups = "drop") %>%
+  left_join(clocks %>% select(task_id, selected, n_selected, training_study_testing_medae = testing_medae,
+                              training_study_testing_r = testing_r), by = "task_id")
+write_table(clock_perf, "epigenetic_clock_performance")
+by(clock_perf %>% select(-clock_set, -task_id, -selected), clock_perf$clock_set, summary)
+clock_perf %>% filter(selected)
+
+# Change in predicted age per month of chronological age
+age_test <- by_prediction(function(d) {
+  broom::tidy(lm(predicted_age ~ age_months + Sex, data = d), conf.int = TRUE) %>% filter(term == "age_months")
+})
+write_table(age_test, "epigenetic_age_slope")
+age_test
+```
+
+### 3. Treatment effect
+
+Samples are the unit. Session (which absorbs chronological age and processing
+order) and sex are covariates. Age is constant within a session, so the test
+gives the same result for predicted age and for Δ-Age. Treatment is tested by
+an F-test and by permuting treatment labels among the three tanks within each
+block (36 assignments), which respects the tank as the unit of treatment. Its
+smallest attainable p is 1/6, because relabelling the treatments identically
+in both blocks leaves the statistic unchanged.
+
+```{r treatment}
+trt_formula <- delta_age ~ Sex + session + Treatment
+f_treatment <- function(d) anova(lm(trt_formula, data = d))["Treatment", c("F value", "Pr(>F)")]
+
+orders <- as.matrix(expand.grid(rep(list(treatment_levels), 3)))
+orders <- orders[apply(orders, 1, function(r) length(unique(r)) == 3), ]
+perms <- expand.grid(b1 = 1:6, b2 = 1:6)
+# Treatment of every sample under tank relabelling i
+relabel <- function(tank, i) {
+  map <- c(setNames(orders[perms$b1[i], ], paste0("B1_", treatment_levels)),
+           setNames(orders[perms$b2[i], ], paste0("B2_", treatment_levels)))
+  factor(map[tank], levels = treatment_levels)
+}
+tank_permutation_p <- function(d) {
+  f_perm <- vapply(seq_len(nrow(perms)), function(i) f_treatment(mutate(d, Treatment = relabel(tank, i)))[[1]], 0)
+  mean(f_perm >= f_treatment(d)[[1]] - 1e-9)
+}
+treatment_effect <- function(d) {
+  f <- f_treatment(d)
+  broom::tidy(lm(trt_formula, data = d), conf.int = TRUE) %>%
+    filter(grepl("^Treatment", term)) %>%
+    transmute(contrast = paste(sub("^Treatment", "", term), "- Control"), estimate_months = estimate,
+              conf.low, conf.high, p = p.value, samples = nrow(d), treatment_F = f[[1]], treatment_F_p = f[[2]])
+}
+
+trt_results <- by_prediction(function(d) treatment_effect(d) %>% mutate(tank_permutation_p = tank_permutation_p(d)))
+write_table(trt_results, "epigenetic_treatment_effect")
+trt_results
+
+# Sex-specific responses
+sex_test <- by_prediction(function(d) {
+  broom::tidy(anova(lm(trt_formula, data = d), lm(update(trt_formula, . ~ . + Treatment:Sex), data = d)))[2, ]
+})
+write_table(sex_test, "epigenetic_treatment_by_sex")
+sex_test
+```
+
+The test is repeated without samples whose recorded clip date disagrees with
+their session, without samples lacking data at more than 10% of the clock
+features, with training means in place of zeros for features without data, and
+separately for the samples of each time point.
+
+```{r sensitivity}
+subsets <- list(
+  `clip date agrees with session` = function(d) filter(d, !age_flag),
+  `at most 10% of features without data` = function(d) filter(d, filled_share <= max_filled),
+  `training means for features without data` = function(d) mutate(d, delta_age = predicted_age_training_mean - age_months),
+  `2 months of treatment` = function(d) filter(d, Timepoint == 1),
+  `4 months of treatment` = function(d) filter(d, Timepoint == 2))
+sens <- by_prediction(function(d) {
+  bind_rows(lapply(subsets, function(keep) {
+    s <- droplevels(keep(d))
+    # Too few samples or an empty treatment group leaves no test
+    if (n_distinct(s$Treatment) < 3 || n_distinct(s$Sex) < 2 || n_distinct(s$session) < 2 || nrow(s) < 12) {
+      return(tibble(samples = nrow(s)))
+    }
+    treatment_effect(s)
+  }), .id = "subset")
+})
+write_table(sens, "epigenetic_treatment_sensitivity")
+sens
+```
+
+### 4. Does the effect depend on the clock?
+
+The same model is fitted to every clock. The clocks share training fish,
+samples and many features, so they are not independent tests and the number of
+clocks with p < 0.05 is not evidence by itself. It is compared with the number
+found after relabelling the tanks, which keeps the dependence between clocks.
+
+```{r per-clock}
+# Predicted ages of one clock set as a samples x clocks matrix, without clocks that predict one age for every sample
+age_matrix <- function(set) {
+  wide <- pred %>% filter(clock_set == set) %>% select(sample, task_id, predicted_age) %>%
+    pivot_wider(names_from = task_id, values_from = predicted_age)
+  y <- as.matrix(wide[, -1])[match(meta$sample, wide$sample), ]
+  y[, apply(y, 2, sd) > 0, drop = FALSE]
+}
+
+# The model of section 3 for all clocks at once: contrasts against Control, their p-values and the treatment F-test
+fit_all_clocks <- function(y, treatment) {
+  d <- mutate(meta, Treatment = treatment)
+  x <- model.matrix(~ Sex + session + Treatment, d)
+  full <- lm.fit(x, y)
+  reduced <- lm.fit(x[, !grepl("^Treatment", colnames(x))], y)
+  rss <- colSums(full$residuals^2)
+  df <- nrow(x) - ncol(x)
+  f <- (colSums(reduced$residuals^2) - rss) / 2 / (rss / df)
+  scale <- sqrt(diag(chol2inv(full$qr$qr[seq_len(ncol(x)), , drop = FALSE])))
+  names(scale) <- colnames(x)
+  bind_rows(lapply(c("Low", "High"), function(g) {
+    term <- paste0("Treatment", g)
+    est <- full$coefficients[term, ]
+    tibble(task_id = colnames(y), contrast = paste(g, "- Control"), estimate_months = est,
+           p = 2 * pt(-abs(est / (scale[[term]] * sqrt(rss / df))), df),
+           treatment_F_p = pf(f, 2, df, lower.tail = FALSE))
+  }))
+}
+share_f05 <- function(fit) mean(fit$treatment_F_p < 0.05)
+fit_clock_set <- function(set) {
+  y <- age_matrix(set)
+  fit <- fit_all_clocks(y, meta$Treatment)
+  relabelled <- vapply(seq_len(nrow(perms)), function(i) share_f05(fit_all_clocks(y, relabel(meta$tank, i))), 0)
+  list(fit = fit, shares = tibble(clock_set = set, share_treatment_F_p05 = share_f05(fit),
+                                  relabelled_share_median = median(relabelled), relabelled_share_max = max(relabelled),
+                                  share_permutation_p = mean(relabelled >= share_f05(fit) - 1e-9)))
+}
+set_fits <- lapply(unname(set_labels), fit_clock_set)
+per_clock <- bind_rows(lapply(set_fits, `[[`, "fit")) %>%
+  mutate(contrast = factor(contrast, c("Low - Control", "High - Control"))) %>%
+  left_join(clocks, by = "task_id") %>% relocate(clock_set)
+write_table(per_clock, "epigenetic_per_clock_treatment")
+
+summarise_effects <- function(d) {
+  d %>% summarise(clocks = n(), median_estimate_months = median(estimate_months),
+                  q05 = quantile(estimate_months, 0.05), q95 = quantile(estimate_months, 0.95),
+                  share_positive = mean(estimate_months > 0), share_p05 = mean(p < 0.05), .groups = "drop")
+}
+shares <- bind_rows(lapply(set_fits, `[[`, "shares")) %>% mutate(clock_set = factor(clock_set, set_labels))
+per_clock_summary <- per_clock %>% group_by(clock_set, contrast) %>% summarise_effects() %>% left_join(shares, by = "clock_set")
+write_table(per_clock_summary, "epigenetic_per_clock_summary")
+per_clock_summary
+```
+
+```{r by-design}
+design_choices <- c(aggregation = "CpG aggregation", coverage = "Minimum coverage", r2_threshold = "R\u00b2 filter",
+                    family = "Penalty", age_transform = "Age transformation")
+option_labels <- c(min5 = "5 reads", min10 = "10 reads", min20 = "20 reads", nofilter = "None", lasso = "Lasso",
+                   elastic_net = "Elastic net", none = "Untransformed", log = "Log", horvath_3 = "Horvath 3 mo",
+                   horvath_6 = "Horvath 6 mo", horvath_12 = "Horvath 12 mo")
+by_design <- per_clock %>%
+  pivot_longer(all_of(names(design_choices)), names_to = "choice", values_to = "option") %>%
+  mutate(choice = factor(design_choices[choice], design_choices), option = coalesce(unname(option_labels[option]), option))
+by_design_summary <- by_design %>% group_by(clock_set, choice, option, contrast) %>% summarise_effects()
+write_table(by_design_summary, "epigenetic_per_clock_by_design")
+by_design_summary
+
+# Treatment effect against the testing error of the clock in the companion study
+per_clock %>% group_by(clock_set, contrast) %>%
+  summarise(spearman_effect_vs_error = cor(estimate_months, testing_medae, method = "spearman"))
+```
+
+## Figures
+
+Predicted age is compared with that of the testing fish of each companion study,
+which no clock was fitted to. Black bars are session medians. The other figures
+are drawn once for each clock set.
+
+```{r validity-figures, fig.width = 10, fig.height = 5}
+sequencing_run <- read_excel(path_metadata) %>% distinct(sample = Sanger_new_ID, run = sequencing_block)
+group_levels <- c("Testing fish, run 1", "Testing fish, run 2", "Rapamycin study, run 2")
+reference <- read_csv(path_reference, show_col_types = FALSE) %>%
+  mutate(clock_set = label_set(clock_set)) %>%
+  left_join(sequencing_run, by = "sample") %>%
+  pivot_longer(c(all_clocks_median, best_clock), names_to = "type", values_to = "predicted_age") %>%
+  mutate(type = factor(c(all_clocks_median = type_levels[1], best_clock = type_levels[2])[type], type_levels),
+         group = paste0("Testing fish, run ", run), age_months = age)
+validity <- bind_rows(reference, ages %>% mutate(group = group_levels[3])) %>% mutate(group = factor(group, group_levels))
+stopifnot(!anyNA(validity$group))
+
+plot_validity <- function(d) {
+  sessions <- d %>% filter(group == group_levels[3]) %>% group_by(clock_set, type, age_months) %>%
+    summarise(predicted_age = median(predicted_age), .groups = "drop")
+  ggplot(d, aes(age_months, predicted_age)) +
+    geom_abline(linetype = "dashed", colour = "grey50") +
+    geom_point(aes(colour = group, shape = group), size = 2.2, stroke = 0.8, alpha = 0.7,
+               position = position_jitter(width = 0.25, height = 0, seed = 1)) +
+    geom_crossbar(data = sessions, aes(ymin = predicted_age, ymax = predicted_age), width = 1.2, linewidth = 0.5) +
+    scale_colour_manual(values = setNames(c("#000000", "#D55E00", "#56B4E9"), group_levels), name = NULL) +
+    scale_shape_manual(values = setNames(c(1, 17, 16), group_levels), name = NULL) +
+    expand_limits(x = c(0, 25), y = c(0, 25)) +
+    guides(colour = guide_legend(nrow = 2), shape = guide_legend(nrow = 2)) +
+    labs(x = "Chronological age (months)", y = "Predicted age (months)") +
+    plot_theme + theme(legend.position = "bottom")
+}
+p_validity <- plot_validity(validity) + facet_grid(type ~ clock_set, scales = "free_y")
+save_fig(p_validity, "panel_clock_validity", width = 10, height = 9)
+p_validity
+```
+
+```{r figures, fig.width = 13, fig.height = 5}
+contrast_cols <- c(`Low - Control` = master_pal[["Low"]], `High - Control` = master_pal[["High"]])
+zero_line <- function(...) geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50", ...)
+option_order <- c("Single CpG", "Cluster", "Tile, RRBS-wide", "Tile, CpG islands", "5 reads", "10 reads", "20 reads",
+                  "None", "0.05", "0.1", "0.2", "0.3", "Lasso", "Elastic net", "Untransformed", "Log", "Horvath 3 mo",
+                  "Horvath 6 mo", "Horvath 12 mo")
+
+# Δ-Age adjusted for session and sex, with brackets for contrasts against Control at p < 0.05
+plot_treatment <- function(set, prediction, label) {
+  d <- ages %>% filter(clock_set == set, type == prediction)
+  d <- d %>% mutate(delta_adj = resid(lm(delta_age ~ Sex + session, data = d)) + mean(delta_age))
+  contrasts <- trt_results %>% filter(clock_set == set, type == prediction, treatment_F_p < 0.05) %>%
+    transmute(group2 = sub(" - Control", "", contrast), p)
+  treatment_halfeye(d, "delta_adj", paste0("\u0394-Age (months)\n", label), contrasts = contrasts)
+}
+
+set_figures <- lapply(names(set_labels), function(id) {
+  set <- set_labels[[id]]
+  effects <- per_clock %>% filter(clock_set == set)
+  effect_range <- range(quantile(effects$estimate_months, c(0.005, 0.995)), effects$estimate_months[effects$selected])
+
+  p_all <- plot_treatment(set, type_levels[1], "median of all clocks")
+  p_best <- plot_treatment(set, type_levels[2], "best clock")
+  p_clocks <- ggplot(effects, aes(contrast, estimate_months, colour = contrast, fill = contrast)) +
+    zero_line() +
+    halfeye() +
+    geom_point(data = ~ filter(.x, selected), position = position_nudge(x = -0.15), shape = 23, size = 4.5, colour = "black") +
+    scale_colour_manual(values = contrast_cols, guide = "none") +
+    scale_fill_manual(values = contrast_cols, guide = "none") +
+    coord_cartesian(ylim = effect_range) +
+    labs(x = NULL, y = "Treatment effect per clock (months)") +
+    plot_theme
+  p_error <- ggplot(effects, aes(testing_medae, estimate_months)) +
+    zero_line() +
+    geom_point(aes(colour = contrast), size = 0.8, alpha = 0.25) +
+    geom_point(data = ~ filter(.x, selected), aes(fill = contrast), shape = 23, size = 4.5) +
+    facet_wrap(~ contrast) +
+    scale_colour_manual(values = contrast_cols, guide = "none") +
+    scale_fill_manual(values = contrast_cols, guide = "none") +
+    coord_cartesian(ylim = effect_range) +
+    labs(x = "Clock testing error (median absolute error, months)", y = "Treatment effect (months)") +
+    plot_theme
+  p_design <- ggplot(by_design_summary %>% filter(clock_set == set) %>% mutate(option = factor(option, rev(option_order))),
+                     aes(median_estimate_months, option, colour = contrast)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+    geom_linerange(aes(xmin = q05, xmax = q95), position = position_dodge(width = 0.6), linewidth = 0.9) +
+    geom_point(position = position_dodge(width = 0.6), size = 2.5) +
+    facet_grid(choice ~ ., scales = "free_y", space = "free_y") +
+    scale_colour_manual(values = contrast_cols) +
+    labs(x = "Treatment effect (months), median and 5th to 95th percentile of clocks", y = NULL, colour = NULL) +
+    plot_theme + theme(legend.position = "bottom", strip.text.y = element_text(angle = 0, hjust = 0))
+
+  save_set <- function(plot, name, ...) save_fig(plot, paste0(name, "_", id), ...)
+  save_set(plot_validity(validity %>% filter(clock_set == set, type == type_levels[1])), "panel_clock_validity", width = 6, height = 5)
+  save_set(p_all, "panel_epigenetic_treatment_all_clocks", width = 5, height = 5)
+  save_set(p_best, "panel_epigenetic_treatment_best_clock", width = 5, height = 5)
+  save_set(p_clocks, "panel_per_clock_effects", width = 5, height = 5)
+  save_set(p_error, "panel_effect_by_clock_error", width = 9, height = 5)
+  save_set(p_design, "panel_effect_by_design", width = 11, height = 9)
+  p_all | p_best | p_clocks
+})
+set_figures
+```
+
+```{r session}
+sessionInfo()
+```

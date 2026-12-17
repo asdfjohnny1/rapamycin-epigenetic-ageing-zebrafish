@@ -1,0 +1,13 @@
+clock_set,type,Treatment,mean_share,max_share,samples_above_10_percent
+Multi-tissue clocks,All clocks (median),Control,0.0823788866328053,0.14665336973089282,12
+Multi-tissue clocks,All clocks (median),Low,0.07740148428412429,0.2614991426377598,8
+Multi-tissue clocks,All clocks (median),High,0.08226918121082748,0.15461541829069203,12
+Multi-tissue clocks,Best clock,Control,0.009765625,0.0625,0
+Multi-tissue clocks,Best clock,Low,0.024193548387096774,0.125,2
+Multi-tissue clocks,Best clock,High,0.016129032258064516,0.0625,0
+Longitudinal clocks,All clocks (median),Control,0.025747627545997527,0.06996028641507356,0
+Longitudinal clocks,All clocks (median),Low,0.022081536642283055,0.15516265000226015,1
+Longitudinal clocks,All clocks (median),High,0.020922460269306907,0.057052512245864655,0
+Longitudinal clocks,Best clock,Control,0.06514830508474573,0.101694915254237,4
+Longitudinal clocks,Best clock,Low,0.0639693821760525,0.152542372881356,4
+Longitudinal clocks,Best clock,High,0.06232914160743574,0.11864406779661,6

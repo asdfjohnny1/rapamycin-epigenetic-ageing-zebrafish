@@ -1,0 +1,13 @@
+plate_col,session,Treatment,n
+1,B1_T1,Control,8
+2,B1_T1,Low,8
+3,B1_T1,High,8
+4,B2_T1,Control,8
+5,B2_T1,Low,8
+6,B2_T1,High,8
+7,B1_T2,Control,8
+8,B1_T2,Low,8
+9,B1_T2,High,8
+10,B2_T2,Control,8
+11,B2_T2,Low,8
+12,B2_T2,High,7
